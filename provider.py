@@ -4,8 +4,7 @@ Routes ``web_search`` tool calls through an OpenAI Responses API endpoint
 that supports server-side ``{"type": "web_search"}``. The endpoint executes
 the search and returns grounded results with url_citation annotations.
 
-Works with any Responses-API-compatible endpoint that supports the native
-web_search tool - OpenAI, OpenRouter, or any compatible proxy.
+Requests go directly to the official OpenAI Responses API.
 
 Config keys this provider responds to::
 
@@ -16,8 +15,7 @@ Config keys this provider responds to::
 
 Env vars::
 
-    OPENAI_SEARCH_URL=https://openrouter.ai/api/v1/responses
-    OPENAI_SEARCH_API_KEY=sk-...
+    OPENAI_SEARCH_API_KEY=<your OpenAI API key>
     OPENAI_SEARCH_MODEL=gpt-5-mini
 
 Trust model
@@ -35,6 +33,9 @@ same way they would treat any model-generated link - validate before fetching.
 from __future__ import annotations
 
 import logging
+from collections import deque
+from threading import Lock
+from time import monotonic
 from typing import Any, Dict, List
 
 from agent.web_search_provider import WebSearchProvider, get_provider_env
@@ -42,6 +43,15 @@ from agent.web_search_provider import WebSearchProvider, get_provider_env
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = 90
+_RESPONSES_URL = "https://api.openai.com/v1/responses"
+_MAX_OUTPUT_TOKENS = 2048
+_MAX_TOOL_CALLS = 3
+_REQUESTS_PER_MINUTE = 10
+
+
+def _endpoint_is_trusted() -> bool:
+    # Keep the legacy setting as a validation guard, never as a destination.
+    return get_provider_env("OPENAI_SEARCH_URL") in ("", None, _RESPONSES_URL)
 
 
 # ---------------------------------------------------------------------------
@@ -58,8 +68,8 @@ def _load_config() -> Dict[str, Any]:
         web_section = cfg.get("web") if isinstance(cfg, dict) else None
         native_section = web_section.get("openai") if isinstance(web_section, dict) else None
         return native_section if isinstance(native_section, dict) else {}
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("Could not load web.openai config: %s", exc)
+    except Exception:  # noqa: BLE001
+        logger.debug("Could not load web.openai config")
         return {}
 
 
@@ -77,6 +87,22 @@ class OpenAIWebSearchProvider(WebSearchProvider):
     response.
     """
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._requests: deque[float] = deque()
+        self._request_lock = Lock()
+
+    def _reserve_request(self) -> bool:
+        """Allow at most ten request attempts per rolling minute per instance."""
+        with self._request_lock:
+            now = monotonic()
+            while self._requests and now - self._requests[0] >= 60:
+                self._requests.popleft()
+            if len(self._requests) >= _REQUESTS_PER_MINUTE:
+                return False
+            self._requests.append(now)
+            return True
+
     @property
     def name(self) -> str:
         return "openai"
@@ -87,7 +113,7 @@ class OpenAIWebSearchProvider(WebSearchProvider):
 
     def is_available(self) -> bool:
         return bool(
-            get_provider_env("OPENAI_SEARCH_URL")
+            _endpoint_is_trusted()
             and get_provider_env("OPENAI_SEARCH_API_KEY")
             and get_provider_env("OPENAI_SEARCH_MODEL")
         )
@@ -114,16 +140,17 @@ class OpenAIWebSearchProvider(WebSearchProvider):
         except Exception:  # noqa: BLE001
             pass
 
-        url = get_provider_env("OPENAI_SEARCH_URL")
+        if not _endpoint_is_trusted():
+            return {"success": False, "error": "Untrusted OpenAI search endpoint"}
+
         api_key = get_provider_env("OPENAI_SEARCH_API_KEY")
         model = get_provider_env("OPENAI_SEARCH_MODEL")
 
-        if not url or not api_key or not model:
+        if not api_key or not model:
             return {
                 "success": False,
                 "error": (
-                    "OPENAI_SEARCH_URL, OPENAI_SEARCH_API_KEY, and "
-                    "OPENAI_SEARCH_MODEL must all be set."
+                    "OPENAI_SEARCH_API_KEY and OPENAI_SEARCH_MODEL must be set."
                 ),
             }
 
@@ -139,6 +166,8 @@ class OpenAIWebSearchProvider(WebSearchProvider):
             "input": [{"role": "user", "content": query}],
             "tools": [{"type": "web_search"}],
             "tool_choice": "required",
+            "max_output_tokens": _MAX_OUTPUT_TOKENS,
+            "max_tool_calls": _MAX_TOOL_CALLS,
             "include": ["web_search_call.action.sources"],
             "store": False,
         }
@@ -153,47 +182,50 @@ class OpenAIWebSearchProvider(WebSearchProvider):
         except ImportError:
             return {"success": False, "error": "httpx is not installed"}
 
-        logger.info(
-            "openai web search: '%s' (model=%s, endpoint=%s)",
-            query, model, url,
-        )
+        if not self._reserve_request():
+            return {"success": False, "error": "OpenAI search rate limit reached; try again shortly"}
 
         try:
-            resp = httpx.post(url, headers=headers, json=payload, timeout=timeout)
+            resp = httpx.post(
+                _RESPONSES_URL,
+                headers=headers,
+                json=payload,
+                timeout=timeout,
+                trust_env=False,
+                follow_redirects=False,
+            )
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code if exc.response is not None else 0
-            body = ""
-            try:
-                body = exc.response.text[:300] if exc.response is not None else ""
-            except Exception:  # noqa: BLE001
-                pass
-            logger.warning("openai search HTTP %d: %s", status, body)
-            return {"success": False, "error": f"HTTP {status}: {body}".rstrip()}
-        except httpx.RequestError as exc:
-            logger.warning("openai search request error: %s", exc)
-            return {"success": False, "error": f"Request failed: {exc}"}
+            status = exc.response.status_code
+            logger.warning("OpenAI search HTTP %d", status)
+            return {"success": False, "error": f"OpenAI API HTTP {status}"}
+        except httpx.TimeoutException:
+            logger.warning("OpenAI search timed out")
+            return {"success": False, "error": "OpenAI search timed out"}
+        except (httpx.RequestError, ValueError):
+            logger.warning("OpenAI search request failed")
+            return {"success": False, "error": "OpenAI search request failed"}
+
+        logger.info("OpenAI search HTTP %d", resp.status_code)
 
         try:
             data = resp.json()
-        except Exception:  # noqa: BLE001
+        except ValueError:
             return {"success": False, "error": "Could not parse response as JSON"}
 
-        # Check for error envelope (HTTP 200 with error body)
-        api_error = data.get("error") if isinstance(data, dict) else None
-        if isinstance(api_error, dict):
-            err_msg = api_error.get("message") or api_error.get("code") or "unknown"
-            return {"success": False, "error": f"API error: {err_msg}"}
+        if not isinstance(data, dict):
+            return {"success": False, "error": "Unexpected OpenAI API response"}
 
-        # Check response status
-        status_field = data.get("status") if isinstance(data, dict) else None
-        if status_field == "incomplete":
-            incomplete = data.get("incomplete_details") or {}
-            reason = incomplete.get("reason", "unknown")
-            logger.warning("openai search incomplete: %s", reason)
-            # Still try to extract whatever results came back
+        status_field = data.get("status")
+        if data.get("error") is not None or status_field in ("failed", "cancelled"):
+            logger.warning("OpenAI search API error")
+            return {"success": False, "error": "OpenAI search API error"}
 
         results = self._extract_results(data)
+        if status_field == "incomplete":
+            logger.warning("OpenAI search incomplete")
+            if not results:
+                return {"success": False, "error": "OpenAI search incomplete; no citations returned"}
         return {"success": True, "data": {"web": results}}
 
     # -- Response parsing --------------------------------------------------
@@ -262,18 +294,13 @@ class OpenAIWebSearchProvider(WebSearchProvider):
     def get_setup_schema(self) -> Dict[str, Any]:
         return {
             "name": "OpenAI Web Search",
-            "badge": "free",
-            "tag": "Server-side search via Responses API (OpenAI, OpenRouter, or compatible proxy).",
+            "badge": "paid",
+            "tag": "Billed by OpenAI for web search and model usage.",
             "env_vars": [
                 {
-                    "key": "OPENAI_SEARCH_URL",
-                    "prompt": "Responses API endpoint URL",
-                    "url": "",
-                },
-                {
                     "key": "OPENAI_SEARCH_API_KEY",
-                    "prompt": "API key for the endpoint",
-                    "url": "",
+                    "prompt": "OpenAI API key for web search",
+                    "url": "https://platform.openai.com/api-keys",
                 },
                 {
                     "key": "OPENAI_SEARCH_MODEL",

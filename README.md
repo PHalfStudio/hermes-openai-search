@@ -4,7 +4,7 @@
 
 **OpenAI web search provider plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent).**
 
-> Server-side agentic search. One tool call, grounded results, no external API keys.
+> Server-side search with citations. OpenAI bills for web search and model usage.
 
 `hermes-openai-search` replaces Hermes's built-in web search backends (Tavily,
 SearXNG, DDGS, etc.) with server-side search via the OpenAI Responses API. The
@@ -12,11 +12,9 @@ search model visits pages, extracts content, and returns a grounded answer with
 citations - replacing the typical two-step `web_search` + `web_extract` workflow
 in a single call.
 
-Works with any endpoint that supports the Responses API native `web_search` tool:
-
-- **OpenAI** directly (`https://api.openai.com/v1/responses`)
-- **OpenRouter** (`https://openrouter.ai/api/v1/responses`)
-- Any Responses-API-compatible endpoint
+This fork sends requests only to `https://api.openai.com/v1/responses`. It
+ignores HTTP proxy and custom CA environment variables and does not follow
+redirects. The host needs direct HTTPS access to OpenAI.
 
 ## Table of contents
 
@@ -42,31 +40,36 @@ content in one call. The search model already visited the page and extracted the
 relevant information. Net savings: ~10-15K chars of context and 1-2 fewer tool
 turns per search.
 
-The search model performs agentic multi-search when needed - it may run multiple
-queries, read pages, and synthesise results before returning a grounded answer
-with `url_citation` annotations.
+The search model can call the web search tool multiple times before returning an
+answer with `url_citation` annotations. Each request allows up to **3 built-in
+tool calls** and **2,048 output tokens**, including reasoning tokens. Each
+provider instance allows **10 request attempts per rolling minute**, including
+failed requests. The rate limit resets on restart and is not shared across
+processes or machines. These limits do not set an account-wide spending cap.
+See [OpenAI's Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+for the request parameters.
 
 ## Quick start
 
 ### Prerequisites
 
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent)
-- An API key for a Responses-API-compatible endpoint
-- A model that supports the Responses API native `web_search` tool (GPT-5 family and above, e.g. `gpt-5-mini`, `gpt-5.4-mini`, `gpt-5.6-luna`)
+- An [OpenAI Platform API key](https://platform.openai.com/api-keys)
+- An OpenAI model that supports the Responses API native `web_search` tool, such as [GPT-5 mini](https://developers.openai.com/api/docs/models/gpt-5-mini)
 
 ### Install the plugin
 
 Clone into the web provider plugin directory:
 
 ```bash
-git clone https://github.com/qxxaa/hermes-openai-search \
+git clone https://github.com/PHalfStudio/hermes-openai-search \
   ~/.hermes/plugins/web/hermes-openai-search
 ```
 
 For a profile-specific install:
 
 ```bash
-git clone https://github.com/qxxaa/hermes-openai-search \
+git clone https://github.com/PHalfStudio/hermes-openai-search \
   ~/.hermes/profiles/myprofile/plugins/web/hermes-openai-search
 ```
 
@@ -75,10 +78,18 @@ git clone https://github.com/qxxaa/hermes-openai-search \
 Add the required environment variables to `~/.hermes/.env`:
 
 ```bash
-OPENAI_SEARCH_URL=https://openrouter.ai/api/v1/responses
-OPENAI_SEARCH_API_KEY=sk-or-v1-...
-OPENAI_SEARCH_MODEL=openai/gpt-5-mini
+OPENAI_SEARCH_API_KEY=YOUR_OPENAI_API_KEY
+OPENAI_SEARCH_MODEL=gpt-5-mini
 ```
+
+When upgrading from 1.x, remove `OPENAI_SEARCH_URL` from the active profile's
+environment, or leave it set to the exact official URL above. Any other value
+blocks search. Use an OpenAI Platform key and an OpenAI model ID, without the
+OpenRouter prefix. If you previously sent an OpenAI key to an endpoint you do not
+trust, revoke it and configure a new key.
+
+For separate Hermes profiles, use a dedicated search key for each profile's
+`.env` so each key can be revoked independently. Keep those files out of Git.
 
 ### Activate it
 
@@ -110,10 +121,15 @@ hermes tools
 
 The web search row should show `openai` as the active backend.
 
-### Update it
+### Pin and update it
+
+Check out a reviewed commit before enabling the plugin. For updates, fetch and
+review the new commit before explicitly changing the installed revision:
 
 ```bash
-cd ~/.hermes/plugins/web/hermes-openai-search && git pull --ff-only
+cd ~/.hermes/plugins/web/hermes-openai-search
+git fetch origin
+git switch --detach REVIEWED_COMMIT
 ```
 
 Restart Hermes after updating.
@@ -124,9 +140,8 @@ Restart Hermes after updating.
 
 | Variable | Description | Example |
 |---|---|---|
-| `OPENAI_SEARCH_URL` | Responses API endpoint | `https://openrouter.ai/api/v1/responses` |
-| `OPENAI_SEARCH_API_KEY` | API key for the endpoint | `sk-or-v1-...` |
-| `OPENAI_SEARCH_MODEL` | Model to use for search | `openai/gpt-5-mini` |
+| `OPENAI_SEARCH_API_KEY` | Dedicated OpenAI Platform API key | Your own API key |
+| `OPENAI_SEARCH_MODEL` | Model to use for search | `gpt-5-mini` |
 
 ### Optional environment variables
 
@@ -147,16 +162,21 @@ web:
 Paste this into a Hermes session to install and configure the plugin:
 
 ```
-Install the hermes-openai-search plugin from github.com/qxxaa/hermes-openai-search.
-Clone it to ~/.hermes/plugins/web/hermes-openai-search/ and configure:
-- OPENAI_SEARCH_URL=<your endpoint>
-- OPENAI_SEARCH_API_KEY=<your key>
-- OPENAI_SEARCH_MODEL=<your model>
+Install the hermes-openai-search plugin from github.com/PHalfStudio/hermes-openai-search.
+Clone it to ~/.hermes/plugins/web/hermes-openai-search/ and check out a commit
+I've reviewed. Ask me to set OPENAI_SEARCH_API_KEY locally in my profile's .env;
+do not ask me to paste the key into chat. Set OPENAI_SEARCH_MODEL=gpt-5-mini
+and remove any old OPENAI_SEARCH_URL override.
 Set web.search_backend to "openai" in config.yaml and add "web-openai"
 to plugins.enabled. Restart to activate.
 ```
 
 ## Trust model
+
+The plugin sends the current query rather than the conversation history. It
+requests `store: false` for the response; OpenAI's other data retention policies
+still apply. Plugin logs omit search queries, response error bodies, and raw
+network exceptions.
 
 Unlike index-backed providers (Brave, Tavily, Exa) which return verbatim
 search-engine results, this backend routes through an LLM. The search model
@@ -173,7 +193,11 @@ hermes-openai-search/
   __init__.py       # Plugin registration
   provider.py       # WebSearchProvider implementation
   plugin.yaml       # Plugin manifest
+  tests/            # Offline request and response checks
 ```
+
+Run the offline checks with `python -B -m unittest discover -s tests -v`
+in a Python environment with `httpx` installed.
 
 ## License
 
